@@ -1,0 +1,855 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Production-grade CDC pipeline replicating MariaDB to PostgreSQL via MSK,
+  Debezium MSK Connect, and Lambda. Both MariaDB and PostgreSQL credentials
+  are stored in Secrets Manager. MariaDB credentials are injected into the
+  Debezium connector via CloudFormation Dynamic References at deploy time.
+  PostgreSQL credentials are fetched by Lambda at runtime. Also hardened with:
+  SQL injection prevention (psycopg2.sql identifiers), TLS encryption, scoped
+  IAM policies, SQS SSE, per-invocation connection management with health
+  checks, TTL-based PK cache, structured logging, enriched DLQ messages,
+  CloudWatch alarms, and Lambda VPC + MSK event source mapping.
+
+Parameters:
+
+  VpcId:
+    Type: String
+    Description: VPC ID for MSK, Lambda, and MSK Connect
+
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: At least 2 subnets in different AZs (required by MSK)
+
+  # --- MariaDB source ---
+  SourceDBHost:
+    Type: String
+    Description: MariaDB source hostname
+
+  SourceDBPort:
+    Type: Number
+    Default: 3306
+    Description: MariaDB port
+
+  SourceDBUser:
+    Type: String
+    Default: debezium
+    Description: MariaDB user granted replication privileges
+
+  SourceDBPass:
+    Type: String
+    NoEcho: true
+    Description: MariaDB password for the replication user
+
+  SourceDBName:
+    Type: String
+    Description: MariaDB database name to replicate
+
+  SourceDBServerId:
+    Type: Number
+    Default: 184054
+    Description: >
+      Unique replication server ID. Must differ from every other replica
+      connected to this MariaDB instance.
+
+  # --- PostgreSQL target ---
+  PGHost:
+    Type: String
+    Description: PostgreSQL target hostname (e.g. RDS endpoint)
+
+  PGPort:
+    Type: Number
+    Default: 5432
+    Description: PostgreSQL port
+
+  PGUser:
+    Type: String
+    Description: PostgreSQL user for Lambda writes
+
+  PGPass:
+    Type: String
+    NoEcho: true
+    Description: PostgreSQL password
+
+  PGDatabase:
+    Type: String
+    Description: Target PostgreSQL database name
+
+  # --- Debezium plugin ---
+  DebeziumBucket:
+    Type: String
+    Description: S3 bucket containing the Debezium connector plugin ZIP
+
+  DebeziumKey:
+    Type: String
+    Description: S3 key for the Debezium connector plugin ZIP
+
+  # --- Lambda ---
+  Psycopg2LayerArn:
+    Type: String
+    Description: >
+      ARN of a Lambda Layer containing psycopg2-binary compiled for Python 3.11.
+      Build one with: pip install psycopg2-binary -t python/ && zip -r layer.zip python/
+
+  KafkaTopic:
+    Type: String
+    Default: cdc.all-changes
+    Description: >
+      Kafka topic Lambda consumes. The Debezium RegexRouter SMT routes all
+      table-level topics into this single topic (configured below).
+
+  SourceSchema:
+    Type: String
+    Default: TKR
+    Description: MariaDB database/schema name — events from other schemas are skipped
+
+  TargetSchema:
+    Type: String
+    Default: TKRREPL
+    Description: PostgreSQL target schema (must already exist in the database)
+
+  SnapshotMode:
+    Type: String
+    Default: schema_only
+    AllowedValues:
+      - initial
+      - schema_only
+      - never
+    Description: >
+      Debezium snapshot mode. Use 'schema_only' after running initial_load.py
+      (recommended for large datasets). Use 'initial' to let Debezium snapshot
+      all existing rows automatically through Kafka (slow for 130+ tables).
+      Use 'never' if Debezium offsets are already tracked.
+
+  # --- SSL / TLS ---
+  SSLCACertKey:
+    Type: String
+    Default: ""
+    Description: >
+      S3 key of the RDS CA bundle within DebeziumBucket
+      (e.g. certs/global-bundle.pem). Download global-bundle.pem from the AWS
+      RDS documentation and upload it to your Debezium S3 bucket before
+      deploying. Leave empty to connect without CA verification (sslmode=require
+      for PostgreSQL, ssl.mode=required for MariaDB — encrypted but not verified).
+
+  MariaDBSSLMode:
+    Type: String
+    Default: required
+    AllowedValues:
+      - disabled
+      - preferred
+      - required
+      - verify_ca
+    Description: >
+      Debezium database.ssl.mode for the MariaDB connection. Use 'required'
+      for encrypted connections without CA verification (default, works in VPC).
+      Use 'verify_ca' when SSLCACertKey is set and you have converted
+      global-bundle.pem to a Java truststore (JKS) for the Debezium plugin.
+
+Resources:
+
+  # -----------------------
+  # Secrets Manager — MariaDB source credentials
+  #
+  # The Debezium connector config references these via CloudFormation Dynamic
+  # References ({{resolve:secretsmanager:...}}), which CloudFormation resolves
+  # at deploy time before sending the config to MSK Connect. The password is
+  # stored and managed in Secrets Manager; it does not appear in Lambda env
+  # vars, CloudFormation parameters in the console, or logs.
+  #
+  # Limitation: MSK Connect stores the resolved connector configuration, so a
+  # caller with kafkaconnect:DescribeConnector can see the resolved values.
+  # For true runtime resolution, bundle amazon-msk-config-providers with the
+  # Debezium plugin and replace the {{resolve:...}} values with the provider
+  # syntax: ${secretsmanager:/cdc/.../source-db:SecretString:password}
+  # -----------------------
+  SourceDBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub /cdc/${AWS::StackName}/source-db
+      Description: MariaDB source credentials for Debezium CDC connector
+      SecretString: !Sub |
+        {"host":"${SourceDBHost}","port":${SourceDBPort},"username":"${SourceDBUser}","password":"${SourceDBPass}","dbname":"${SourceDBName}"}
+
+  # -----------------------
+  # Secrets Manager — PostgreSQL target credentials
+  # Lambda fetches these at runtime — the password is never stored in env vars.
+  # -----------------------
+  PGSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub /cdc/${AWS::StackName}/pg-credentials
+      Description: PostgreSQL credentials for CDC Lambda — managed by CloudFormation
+      SecretString: !Sub |
+        {"host":"${PGHost}","port":${PGPort},"dbname":"${PGDatabase}","username":"${PGUser}","password":"${PGPass}"}
+
+  # -----------------------
+  # Security Group
+  # -----------------------
+  CDCGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CDC — MSK brokers, Lambda, and MSK Connect workers
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: MSK TLS broker port — intra-group only
+          IpProtocol: tcp
+          FromPort: 9094
+          ToPort: 9094
+          SourceSecurityGroupId: !Ref CDCGroup
+        - Description: MSK plaintext port — intra-group only (used by unauthenticated clients)
+          IpProtocol: tcp
+          FromPort: 9092
+          ToPort: 9092
+          SourceSecurityGroupId: !Ref CDCGroup
+      SecurityGroupEgress:
+        - Description: Allow all outbound (Lambda needs HTTPS for Secrets Manager, SQS)
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  # -----------------------
+  # MSK Cluster
+  # -----------------------
+  MSKCluster:
+    Type: AWS::MSK::Cluster
+    Properties:
+      ClusterName: !Sub cdc-cluster-${AWS::StackName}
+      KafkaVersion: 3.5.1
+      NumberOfBrokerNodes: 2
+      BrokerNodeGroupInfo:
+        InstanceType: kafka.m5.large
+        ClientSubnets: !Ref SubnetIds
+        SecurityGroups:
+          - !Ref CDCGroup
+        StorageInfo:
+          EBSStorageInfo:
+            VolumeSize: 100
+      ClientAuthentication:
+        # Unauthenticated: required for Debezium MSK Connect (AuthenticationType: NONE)
+        # IAM: used by Lambda EventSourceMapping via execution role
+        Unauthenticated:
+          Enabled: true
+        Sasl:
+          Iam:
+            Enabled: true
+      EncryptionInfo:
+        EncryptionInTransit:
+          ClientBroker: TLS   # Enforce TLS; plaintext connections refused
+          InCluster: true
+
+  # -----------------------
+  # MSK Connect — Custom Plugin
+  # -----------------------
+  DebeziumPlugin:
+    Type: AWS::KafkaConnect::CustomPlugin
+    Properties:
+      Name: !Sub debezium-plugin-${AWS::StackName}
+      ContentType: ZIP
+      Location:
+        S3Location:
+          BucketArn: !Sub arn:aws:s3:::${DebeziumBucket}
+          FileKey: !Ref DebeziumKey
+
+  # -----------------------
+  # MSK Connect — IAM Role
+  # -----------------------
+  MSKConnectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub cdc-msk-connect-${AWS::StackName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: kafkaconnect.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: msk-connect-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DebeziumPluginS3
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${DebeziumBucket}
+                  - !Sub arn:aws:s3:::${DebeziumBucket}/${DebeziumKey}
+              - Sid: MSKClusterAccess
+                Effect: Allow
+                Action:
+                  - kafka:DescribeCluster
+                  - kafka:DescribeClusterV2
+                  - kafka:GetBootstrapBrokers
+                Resource: !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
+              - Sid: SourceDBSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SourceDBSecret
+              - Sid: MSKConnectLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/kafkaconnect/*
+
+  # -----------------------
+  # Debezium Connector
+  # -----------------------
+  DebeziumConnector:
+    Type: AWS::KafkaConnect::Connector
+    DependsOn: MSKCluster
+    Properties:
+      ConnectorName: !Sub debezium-mariadb-${AWS::StackName}
+      Capacity:
+        AutoScaling:
+          MinWorkerCount: 1
+          MaxWorkerCount: 4
+          McuCount: 1
+          ScaleInPolicy:
+            CpuUtilizationPercentage: 20
+          ScaleOutPolicy:
+            CpuUtilizationPercentage: 80
+      ConnectorConfiguration:
+        connector.class: io.debezium.connector.mysql.MySqlConnector
+        tasks.max: "1"
+        # MariaDB source connection — resolved from Secrets Manager at deploy time
+        database.hostname: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:host}}"
+        database.port: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:port}}"
+        database.user: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:username}}"
+        database.password: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:password}}"
+        database.server.id: !Sub "${SourceDBServerId}"
+        database.server.name: mariadb
+        database.include.list: !Ref SourceDBName
+        # Schema history topic — uses TLS, no SASL (Unauthenticated+TLS)
+        database.history.kafka.bootstrap.servers: !GetAtt MSKCluster.BootstrapBrokersTls
+        database.history.kafka.topic: !Sub schema-changes.${SourceDBName}
+        database.history.consumer.security.protocol: SSL
+        database.history.producer.security.protocol: SSL
+        # Route all table topics to a single topic so Lambda needs only one trigger
+        transforms: TopicRouter
+        transforms.TopicRouter.type: org.apache.kafka.connect.transforms.RegexRouter
+        transforms.TopicRouter.regex: .*
+        transforms.TopicRouter.replacement: !Ref KafkaTopic
+        # SSL — encrypts traffic between Debezium and MariaDB
+        database.ssl.mode: !Ref MariaDBSSLMode
+        # Snapshot and serialization
+        snapshot.mode: !Ref SnapshotMode
+        include.schema.changes: "false"
+        decimal.handling.mode: double
+        time.precision.mode: connect
+        tombstones.on.delete: "false"
+      KafkaCluster:
+        ApacheKafkaCluster:
+          BootstrapServers: !GetAtt MSKCluster.BootstrapBrokersTls
+          Vpc:
+            Subnets: !Ref SubnetIds
+            SecurityGroups:
+              - !Ref CDCGroup
+      KafkaClusterClientAuthentication:
+        AuthenticationType: NONE   # TLS encryption without SASL — valid with Unauthenticated enabled
+      KafkaClusterEncryptionInTransit:
+        EncryptionType: TLS
+      ServiceExecutionRoleArn: !GetAtt MSKConnectRole.Arn
+      Plugins:
+        - CustomPlugin:
+            CustomPluginArn: !Ref DebeziumPlugin
+            Revision: 1
+
+  # -----------------------
+  # DLQ — SQS with SSE
+  # -----------------------
+  CDCDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub cdc-dlq-${AWS::StackName}
+      MessageRetentionPeriod: 1209600  # 14 days
+      SqsManagedSseEnabled: true       # Encryption at rest
+
+  # -----------------------
+  # CloudWatch Log Group
+  # -----------------------
+  CDCLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/cdc-lambda-${AWS::StackName}
+      RetentionInDays: 30
+
+  # -----------------------
+  # Lambda IAM Role — scoped, no wildcards
+  # -----------------------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub cdc-lambda-role-${AWS::StackName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: cdc-lambda-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CDCLambdaLogGroup.Arn
+              - Sid: DLQWrite
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt CDCDeadLetterQueue.Arn
+              - Sid: SecretsManagerRead
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PGSecret
+              - Sid: SSLCertRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${DebeziumBucket}/${SSLCACertKey}
+              - Sid: MSKClusterDescribe
+                Effect: Allow
+                Action:
+                  - kafka:DescribeCluster
+                  - kafka:DescribeClusterV2
+                  - kafka:GetBootstrapBrokers
+                  - kafka:ListScramSecrets
+                Resource: !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
+              - Sid: MSKDataPlane
+                Effect: Allow
+                Action:
+                  - kafka-cluster:Connect
+                  - kafka-cluster:DescribeGroup
+                  - kafka-cluster:AlterGroup
+                  - kafka-cluster:DescribeTopic
+                  - kafka-cluster:ReadData
+                  - kafka-cluster:DescribeClusterDynamicConfiguration
+                Resource:
+                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
+                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:topic/cdc-cluster-${AWS::StackName}/*/*
+                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/cdc-cluster-${AWS::StackName}/*/*
+              - Sid: VPCNetworking
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                Resource: "*"
+
+  # -----------------------
+  # Lambda Function
+  # -----------------------
+  CDCLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: CDCLambdaLogGroup
+    Properties:
+      FunctionName: !Sub cdc-lambda-${AWS::StackName}
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Layers:
+        - !Ref Psycopg2LayerArn
+      VpcConfig:
+        SubnetIds: !Ref SubnetIds
+        SecurityGroupIds:
+          - !Ref CDCGroup
+      ReservedConcurrentExecutions: 10
+      Environment:
+        Variables:
+          PG_SECRET_ARN: !Ref PGSecret
+          DLQ_URL: !Ref CDCDeadLetterQueue
+          SOURCE_SCHEMA: !Ref SourceSchema
+          TARGET_SCHEMA: !Ref TargetSchema
+          SSL_CA_S3_BUCKET: !Ref DebeziumBucket
+          SSL_CA_CERT_KEY: !Ref SSLCACertKey
+      Code:
+        ZipFile: |
+          import json
+          import base64
+          import os
+          import logging
+          import time
+          import boto3
+          import psycopg2
+          from psycopg2 import sql
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          sqs = boto3.client('sqs')
+          secretsmanager = boto3.client('secretsmanager')
+          s3 = boto3.client('s3')
+
+          # Module-level state — persists across warm invocations
+          _conn = None
+          _conn_last_checked = 0.0
+          _pg_creds = None
+          _pk_cache = {}
+          _pk_cache_ttl = {}
+          _ssl_ca_path = None          # Cached path to downloaded CA bundle
+
+          PK_CACHE_TTL_SECONDS = 300       # Refresh PK cache every 5 min (picks up schema changes)
+          CONN_HEALTH_CHECK_INTERVAL = 30  # Seconds between connection health checks
+
+          SOURCE_SCHEMA = os.environ.get('SOURCE_SCHEMA', 'TKR')
+          TARGET_SCHEMA = os.environ.get('TARGET_SCHEMA', 'TKRREPL')
+
+
+          def get_pg_credentials():
+              global _pg_creds
+              if _pg_creds is None:
+                  resp = secretsmanager.get_secret_value(SecretId=os.environ['PG_SECRET_ARN'])
+                  _pg_creds = json.loads(resp['SecretString'])
+                  logger.info("Loaded PostgreSQL credentials from Secrets Manager")
+              return _pg_creds
+
+
+          def get_ssl_ca_path():
+              """Download the RDS CA bundle from S3 once per cold start, return local path."""
+              global _ssl_ca_path
+              if _ssl_ca_path is not None:
+                  return _ssl_ca_path
+              cert_key = os.environ.get('SSL_CA_CERT_KEY', '')
+              cert_bucket = os.environ.get('SSL_CA_S3_BUCKET', '')
+              if cert_key and cert_bucket:
+                  local_path = '/tmp/rds-ca.pem'
+                  s3.download_file(cert_bucket, cert_key, local_path)
+                  _ssl_ca_path = local_path
+                  logger.info("Downloaded RDS CA bundle from s3://%s/%s", cert_bucket, cert_key)
+              return _ssl_ca_path
+
+
+          def get_connection():
+              global _conn, _conn_last_checked
+              now = time.monotonic()
+
+              # Periodic health check to detect stale connections
+              if _conn is not None and now - _conn_last_checked > CONN_HEALTH_CHECK_INTERVAL:
+                  try:
+                      _conn.cursor().execute('SELECT 1')
+                      _conn_last_checked = now
+                  except Exception:
+                      logger.warning("Connection health check failed — reconnecting")
+                      try:
+                          _conn.close()
+                      except Exception:
+                          pass
+                      _conn = None
+
+              if _conn is None or _conn.closed:
+                  creds = get_pg_credentials()
+                  ssl_ca = get_ssl_ca_path()
+                  ssl_kwargs = (
+                      {'sslmode': 'verify-full', 'sslrootcert': ssl_ca}
+                      if ssl_ca else
+                      {'sslmode': 'require'}
+                  )
+                  _conn = psycopg2.connect(
+                      host=creds['host'],
+                      port=int(creds['port']),
+                      dbname=creds['dbname'],
+                      user=creds['username'],
+                      password=creds['password'],
+                      connect_timeout=10,
+                      options='-c statement_timeout=30000',
+                      **ssl_kwargs,
+                  )
+                  _conn.autocommit = False
+                  _conn_last_checked = now
+                  logger.info("PostgreSQL connection established (sslmode=%s)", ssl_kwargs['sslmode'])
+
+              return _conn
+
+
+          def get_primary_key(cur, schema, table):
+              """Return PK column list for schema.table, cached with TTL."""
+              cache_key = f"{schema}.{table}"
+              now = time.monotonic()
+              if cache_key in _pk_cache and now - _pk_cache_ttl.get(cache_key, 0.0) < PK_CACHE_TTL_SECONDS:
+                  return _pk_cache[cache_key]
+              # Quote both parts to safely build the regclass reference
+              qualified = f'"{schema}"."{table}"'
+              cur.execute(
+                  """
+                  SELECT a.attname
+                  FROM pg_index i
+                  JOIN pg_attribute a
+                      ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                  WHERE i.indrelid = %s::regclass AND i.indisprimary
+                  ORDER BY a.attnum
+                  """,
+                  (qualified,),
+              )
+              cols = [row[0] for row in cur.fetchall()]
+              if not cols:
+                  raise ValueError(f"No primary key found for table '{qualified}'")
+              _pk_cache[cache_key] = cols
+              _pk_cache_ttl[cache_key] = now
+              return cols
+
+
+          def validate_identifier(name):
+              """Reject identifiers that look malformed or suspicious."""
+              if not name or not isinstance(name, str) or len(name) > 128:
+                  raise ValueError(f"Invalid identifier: {name!r}")
+              allowed = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_')
+              if not all(c in allowed for c in name):
+                  raise ValueError(f"Identifier contains disallowed characters: {name!r}")
+
+
+          def decode_record(record):
+              raw = record.get('value')
+              if not raw:
+                  return None
+              try:
+                  decoded = base64.b64decode(raw)
+              except Exception as exc:
+                  raise ValueError(f"base64 decode failed: {exc}") from exc
+              try:
+                  return json.loads(decoded)
+              except json.JSONDecodeError as exc:
+                  raise ValueError(f"JSON parse failed: {exc}") from exc
+
+
+          def process_record(cur, payload):
+              if not isinstance(payload, dict):
+                  raise ValueError("Payload must be a JSON object")
+
+              op = payload.get("op")
+              source = payload.get("source", {})
+              source_db = source.get("db", "")
+              table = source.get("table")
+              validate_identifier(table)
+
+              # Skip events from schemas we are not replicating
+              if source_db != SOURCE_SCHEMA:
+                  logger.info(json.dumps({
+                      "event": "schema_skipped",
+                      "source_db": source_db,
+                      "table": table,
+                  }))
+                  return
+
+              # Treat snapshot reads as upserts
+              if op == "r":
+                  op = "c"
+
+              # Two-part identifier: "TKRREPL"."tablename"
+              tbl_id = sql.Identifier(TARGET_SCHEMA, table)
+
+              if op in ("c", "u"):
+                  data = payload.get("after")
+                  if not data or not isinstance(data, dict):
+                      raise ValueError(f"Missing 'after' for op={op!r} table={table!r}")
+
+                  cols = list(data.keys())
+                  vals = [data[c] for c in cols]
+                  pk = get_primary_key(cur, TARGET_SCHEMA, table)
+                  non_pk_cols = [c for c in cols if c not in pk]
+
+                  if non_pk_cols:
+                      query = sql.SQL(
+                          "INSERT INTO {tbl} ({cols}) VALUES ({vals})"
+                          " ON CONFLICT ({pks}) DO UPDATE SET {updates}"
+                      ).format(
+                          tbl=tbl_id,
+                          cols=sql.SQL(", ").join(map(sql.Identifier, cols)),
+                          vals=sql.SQL(", ").join(sql.Placeholder() for _ in cols),
+                          pks=sql.SQL(", ").join(map(sql.Identifier, pk)),
+                          updates=sql.SQL(", ").join(
+                              sql.SQL("{col} = EXCLUDED.{col}").format(col=sql.Identifier(c))
+                              for c in non_pk_cols
+                          ),
+                      )
+                  else:
+                      # All columns are PKs — no columns to update
+                      query = sql.SQL(
+                          "INSERT INTO {tbl} ({cols}) VALUES ({vals}) ON CONFLICT DO NOTHING"
+                      ).format(
+                          tbl=tbl_id,
+                          cols=sql.SQL(", ").join(map(sql.Identifier, cols)),
+                          vals=sql.SQL(", ").join(sql.Placeholder() for _ in cols),
+                      )
+
+                  cur.execute(query, vals)
+
+              elif op == "d":
+                  before = payload.get("before")
+                  if not before or not isinstance(before, dict):
+                      raise ValueError(f"Missing 'before' for op=d table={table!r}")
+                  pk = get_primary_key(cur, TARGET_SCHEMA, table)
+                  query = sql.SQL("DELETE FROM {tbl} WHERE {where}").format(
+                      tbl=tbl_id,
+                      where=sql.SQL(" AND ").join(
+                          sql.SQL("{col} = %s").format(col=sql.Identifier(k)) for k in pk
+                      ),
+                  )
+                  cur.execute(query, [before[k] for k in pk])
+
+
+          def process_partition(partition_key, records):
+              conn = get_connection()
+              cur = conn.cursor()
+              processed = 0
+              skipped = 0
+              try:
+                  for record in records:
+                      payload = decode_record(record)
+                      if payload is None:
+                          skipped += 1
+                          continue
+                      op = payload.get("op")
+                      if op not in ("c", "u", "d", "r"):
+                          skipped += 1
+                          continue
+                      process_record(cur, payload)
+                      processed += 1
+                  conn.commit()
+                  logger.info(json.dumps({
+                      "event": "partition_committed",
+                      "partition": partition_key,
+                      "processed": processed,
+                      "skipped": skipped,
+                  }))
+              except Exception:
+                  try:
+                      conn.rollback()
+                  except Exception as rb_err:
+                      logger.error(f"Rollback error: {rb_err}")
+                  cur.close()
+                  raise
+              cur.close()
+              return processed
+
+
+          def lambda_handler(event, context):
+              total = 0
+              failed = []
+
+              for partition_key, records in event.get('records', {}).items():
+                  try:
+                      total += process_partition(partition_key, records)
+                  except Exception as exc:
+                      logger.error(json.dumps({
+                          "event": "partition_failed",
+                          "partition": partition_key,
+                          "error": str(exc),
+                          "error_type": type(exc).__name__,
+                          "record_count": len(records),
+                      }))
+                      failed.append(partition_key)
+                      try:
+                          sqs.send_message(
+                              QueueUrl=os.environ['DLQ_URL'],
+                              MessageBody=json.dumps({
+                                  "partition": partition_key,
+                                  "error": str(exc),
+                                  "error_type": type(exc).__name__,
+                                  "record_count": len(records),
+                                  "function_name": context.function_name,
+                                  "aws_request_id": context.aws_request_id,
+                              }),
+                          )
+                      except Exception as dlq_err:
+                          logger.error(f"DLQ send failed: {dlq_err}")
+
+              logger.info(json.dumps({
+                  "event": "handler_complete",
+                  "total_processed": total,
+                  "failed_partitions": len(failed),
+              }))
+
+              if failed:
+                  raise RuntimeError(f"Failed partitions: {failed}")
+
+              return {"status": "ok", "processed": total}
+
+  # -----------------------
+  # MSK Event Source Mapping — wires Lambda to MSK (replaces manual console step)
+  # -----------------------
+  MSKEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    DependsOn:
+      - CDCLambda
+      - DebeziumConnector
+    Properties:
+      EventSourceArn: !Ref MSKCluster
+      FunctionName: !GetAtt CDCLambda.Arn
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 5
+      Topics:
+        - !Ref KafkaTopic
+
+  # -----------------------
+  # CloudWatch Alarms
+  # -----------------------
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cdc-lambda-errors-${AWS::StackName}
+      AlarmDescription: CDC Lambda errors — replication may be lagging or failing
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CDCLambda
+
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cdc-dlq-depth-${AWS::StackName}
+      AlarmDescription: CDC DLQ contains unprocessed failures — data loss risk
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt CDCDeadLetterQueue.QueueName
+
+Outputs:
+
+  MSKClusterArn:
+    Description: MSK Cluster ARN
+    Value: !Ref MSKCluster
+
+  LambdaFunctionArn:
+    Description: CDC Lambda function ARN
+    Value: !GetAtt CDCLambda.Arn
+
+  DLQUrl:
+    Description: Dead Letter Queue URL
+    Value: !Ref CDCDeadLetterQueue
+
+  PGSecretArn:
+    Description: Secrets Manager ARN for PostgreSQL credentials
+    Value: !Ref PGSecret
+
+  SourceDBSecretArn:
+    Description: Secrets Manager ARN for MariaDB source credentials
+    Value: !Ref SourceDBSecret

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Environment / secrets — never commit credentials or CA bundles
+.env
+*.pem
+
+# macOS
+.DS_Store
+
+# Claude internal
+.claude/
+
+# Editor
+.idea/
+.vscode/
+*.swp
