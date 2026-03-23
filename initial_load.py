@@ -2,9 +2,9 @@
 """
 initial_load.py — Bulk copy MariaDB (TKR schema) → PostgreSQL (TKRREPL schema).
 
-Run this BEFORE deploying the CDC stack with SnapshotMode=schema_only to
+Run this BEFORE deploying the CDC stack with MigrationMode=cdc to
 pre-populate the target database with all existing rows. The CDC pipeline then
-takes over for ongoing changes, with no need for Debezium to re-snapshot.
+takes over for ongoing changes, with no need for DMS to re-snapshot.
 
 Designed for large datasets (100 GB+):
   - SSDictCursor streams rows from MariaDB without loading full tables into memory
@@ -722,8 +722,8 @@ def print_binlog_handoff(binlog_file: str, binlog_pos: int) -> None:
     print(f"  binlog_file : {binlog_file}")
     print(f"  binlog_pos  : {binlog_pos}")
     print()
-    print("  Deploy the CDC stack with SnapshotMode=schema_only.")
-    print("  Debezium will stream changes from the current binlog")
+    print("  Deploy the CDC stack with MigrationMode=cdc.")
+    print("  DMS will stream changes from the current binlog")
     print("  position onward. Any DML that occurred during this load")
     print("  will arrive as CDC events and be upserted by Lambda.")
     print("=" * 65)

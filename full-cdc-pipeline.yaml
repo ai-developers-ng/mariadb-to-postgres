@@ -1,24 +1,24 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Production-grade CDC pipeline replicating MariaDB to PostgreSQL via MSK,
-  Debezium MSK Connect, and Lambda. Both MariaDB and PostgreSQL credentials
-  are stored in Secrets Manager. MariaDB credentials are injected into the
-  Debezium connector via CloudFormation Dynamic References at deploy time.
-  PostgreSQL credentials are fetched by Lambda at runtime. Also hardened with:
-  SQL injection prevention (psycopg2.sql identifiers), TLS encryption, scoped
-  IAM policies, SQS SSE, per-invocation connection management with health
-  checks, TTL-based PK cache, structured logging, enriched DLQ messages,
-  CloudWatch alarms, and Lambda VPC + MSK event source mapping.
+  Production-grade CDC pipeline replicating MariaDB to PostgreSQL via
+  AWS DMS streaming CDC → Kinesis Data Streams → Lambda. MariaDB and
+  PostgreSQL credentials are stored in Secrets Manager. PostgreSQL
+  credentials are fetched by Lambda at runtime. Hardened with:
+  SQL injection prevention (psycopg2.sql identifiers), TLS encryption,
+  scoped IAM policies, SQS SSE, per-invocation connection management
+  with health checks, TTL-based PK cache, structured logging, enriched
+  DLQ messages, CloudWatch alarms, and Lambda VPC + Kinesis event
+  source mapping.
 
 Parameters:
 
   VpcId:
     Type: String
-    Description: VPC ID for MSK, Lambda, and MSK Connect
+    Description: VPC ID for DMS, Lambda, and Kinesis
 
   SubnetIds:
     Type: CommaDelimitedList
-    Description: At least 2 subnets in different AZs (required by MSK)
+    Description: At least 2 subnets in different AZs (required by DMS)
 
   # --- MariaDB source ---
   SourceDBHost:
@@ -32,8 +32,10 @@ Parameters:
 
   SourceDBUser:
     Type: String
-    Default: debezium
-    Description: MariaDB user granted replication privileges
+    Default: dms_user
+    Description: >
+      MariaDB user granted replication privileges.
+      Required grants: REPLICATION SLAVE, REPLICATION CLIENT, SELECT.
 
   SourceDBPass:
     Type: String
@@ -43,13 +45,6 @@ Parameters:
   SourceDBName:
     Type: String
     Description: MariaDB database name to replicate
-
-  SourceDBServerId:
-    Type: Number
-    Default: 184054
-    Description: >
-      Unique replication server ID. Must differ from every other replica
-      connected to this MariaDB instance.
 
   # --- PostgreSQL target ---
   PGHost:
@@ -74,14 +69,43 @@ Parameters:
     Type: String
     Description: Target PostgreSQL database name
 
-  # --- Debezium plugin ---
-  DebeziumBucket:
-    Type: String
-    Description: S3 bucket containing the Debezium connector plugin ZIP
+  # --- Kinesis ---
+  KinesisShardCount:
+    Type: Number
+    Default: 2
+    Description: >
+      Number of Kinesis shards. Each shard supports 1 MB/s write and 2 MB/s
+      read. DMS partitions records by schema.table (PartitionIncludeSchemaTable)
+      so changes for the same table always land on the same shard (ordered).
+      Increase for high-throughput workloads.
 
-  DebeziumKey:
+  # --- DMS ---
+  DMSInstanceClass:
     Type: String
-    Description: S3 key for the Debezium connector plugin ZIP
+    Default: dms.t3.medium
+    AllowedValues:
+      - dms.t3.micro
+      - dms.t3.small
+      - dms.t3.medium
+      - dms.t3.large
+      - dms.c5.large
+      - dms.c5.xlarge
+      - dms.c5.2xlarge
+    Description: >
+      DMS replication instance class. dms.t3.medium suits most CDC workloads;
+      scale up for high-throughput tables or many tables in parallel.
+
+  MigrationMode:
+    Type: String
+    Default: cdc
+    AllowedValues:
+      - cdc
+      - full-load-and-cdc
+    Description: >
+      DMS migration type. Use 'cdc' after running initial_load.py (recommended
+      for large datasets — tables must already exist and be populated in
+      PostgreSQL). Use 'full-load-and-cdc' to let DMS snapshot all existing
+      rows first, then switch to CDC automatically.
 
   # --- Lambda ---
   Psycopg2LayerArn:
@@ -89,13 +113,6 @@ Parameters:
     Description: >
       ARN of a Lambda Layer containing psycopg2-binary compiled for Python 3.11.
       Build one with: pip install psycopg2-binary -t python/ && zip -r layer.zip python/
-
-  KafkaTopic:
-    Type: String
-    Default: cdc.all-changes
-    Description: >
-      Kafka topic Lambda consumes. The Debezium RegexRouter SMT routes all
-      table-level topics into this single topic (configured below).
 
   SourceSchema:
     Type: String
@@ -107,66 +124,34 @@ Parameters:
     Default: TKRREPL
     Description: PostgreSQL target schema (must already exist in the database)
 
-  SnapshotMode:
-    Type: String
-    Default: schema_only
-    AllowedValues:
-      - initial
-      - schema_only
-      - never
-    Description: >
-      Debezium snapshot mode. Use 'schema_only' after running initial_load.py
-      (recommended for large datasets). Use 'initial' to let Debezium snapshot
-      all existing rows automatically through Kafka (slow for 130+ tables).
-      Use 'never' if Debezium offsets are already tracked.
-
   # --- SSL / TLS ---
+  CertBucket:
+    Type: String
+    Default: ""
+    Description: >
+      S3 bucket containing the RDS CA bundle (global-bundle.pem).
+      Required when SSLCACertKey is set. Leave empty to connect to PostgreSQL
+      without CA verification (sslmode=require — encrypted but not verified).
+
   SSLCACertKey:
     Type: String
     Default: ""
     Description: >
-      S3 key of the RDS CA bundle within DebeziumBucket
-      (e.g. certs/global-bundle.pem). Download global-bundle.pem from the AWS
-      RDS documentation and upload it to your Debezium S3 bucket before
-      deploying. Leave empty to connect without CA verification (sslmode=require
-      for PostgreSQL, ssl.mode=required for MariaDB — encrypted but not verified).
-
-  MariaDBSSLMode:
-    Type: String
-    Default: required
-    AllowedValues:
-      - disabled
-      - preferred
-      - required
-      - verify_ca
-    Description: >
-      Debezium database.ssl.mode for the MariaDB connection. Use 'required'
-      for encrypted connections without CA verification (default, works in VPC).
-      Use 'verify_ca' when SSLCACertKey is set and you have converted
-      global-bundle.pem to a Java truststore (JKS) for the Debezium plugin.
+      S3 key of the RDS CA bundle within CertBucket (e.g. certs/global-bundle.pem).
+      Download global-bundle.pem from the AWS RDS documentation and upload it
+      to CertBucket before deploying. Leave empty to skip CA verification.
 
 Resources:
 
   # -----------------------
   # Secrets Manager — MariaDB source credentials
-  #
-  # The Debezium connector config references these via CloudFormation Dynamic
-  # References ({{resolve:secretsmanager:...}}), which CloudFormation resolves
-  # at deploy time before sending the config to MSK Connect. The password is
-  # stored and managed in Secrets Manager; it does not appear in Lambda env
-  # vars, CloudFormation parameters in the console, or logs.
-  #
-  # Limitation: MSK Connect stores the resolved connector configuration, so a
-  # caller with kafkaconnect:DescribeConnector can see the resolved values.
-  # For true runtime resolution, bundle amazon-msk-config-providers with the
-  # Debezium plugin and replace the {{resolve:...}} values with the provider
-  # syntax: ${secretsmanager:/cdc/.../source-db:SecretString:password}
+  # Used by DMS source endpoint via CloudFormation Dynamic References.
   # -----------------------
   SourceDBSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub /cdc/${AWS::StackName}/source-db
-      Description: MariaDB source credentials for Debezium CDC connector
+      Description: MariaDB source credentials for DMS CDC replication
       SecretString: !Sub |
         {"host":"${SourceDBHost}","port":${SourceDBPort},"username":"${SourceDBUser}","password":"${SourceDBPass}","dbname":"${SourceDBName}"}
 
@@ -184,181 +169,195 @@ Resources:
 
   # -----------------------
   # Security Group
+  # DMS and Lambda share this group. All outbound allowed so DMS can reach
+  # MariaDB and Kinesis, and Lambda can reach PostgreSQL, Secrets Manager,
+  # SQS, and S3.
   # -----------------------
   CDCGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: CDC — MSK brokers, Lambda, and MSK Connect workers
+      GroupDescription: CDC — DMS replication instance and Lambda workers
       VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - Description: MSK TLS broker port — intra-group only
-          IpProtocol: tcp
-          FromPort: 9094
-          ToPort: 9094
-          SourceSecurityGroupId: !Ref CDCGroup
-        - Description: MSK plaintext port — intra-group only (used by unauthenticated clients)
-          IpProtocol: tcp
-          FromPort: 9092
-          ToPort: 9092
-          SourceSecurityGroupId: !Ref CDCGroup
       SecurityGroupEgress:
-        - Description: Allow all outbound (Lambda needs HTTPS for Secrets Manager, SQS)
+        - Description: Allow all outbound
           IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
 
   # -----------------------
-  # MSK Cluster
+  # Kinesis Data Stream
+  # DMS writes CDC events here; Lambda reads from it.
+  # KMS encryption at rest with the AWS-managed Kinesis key.
   # -----------------------
-  MSKCluster:
-    Type: AWS::MSK::Cluster
+  KinesisStream:
+    Type: AWS::Kinesis::Stream
     Properties:
-      ClusterName: !Sub cdc-cluster-${AWS::StackName}
-      KafkaVersion: 3.5.1
-      NumberOfBrokerNodes: 2
-      BrokerNodeGroupInfo:
-        InstanceType: kafka.m5.large
-        ClientSubnets: !Ref SubnetIds
-        SecurityGroups:
-          - !Ref CDCGroup
-        StorageInfo:
-          EBSStorageInfo:
-            VolumeSize: 100
-      ClientAuthentication:
-        # Unauthenticated: required for Debezium MSK Connect (AuthenticationType: NONE)
-        # IAM: used by Lambda EventSourceMapping via execution role
-        Unauthenticated:
-          Enabled: true
-        Sasl:
-          Iam:
-            Enabled: true
-      EncryptionInfo:
-        EncryptionInTransit:
-          ClientBroker: TLS   # Enforce TLS; plaintext connections refused
-          InCluster: true
+      Name: !Sub cdc-stream-${AWS::StackName}
+      ShardCount: !Ref KinesisShardCount
+      RetentionPeriodHours: 168  # 7 days
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
 
   # -----------------------
-  # MSK Connect — Custom Plugin
+  # DMS — Replication Subnet Group
+  # DMS requires subnets in at least 2 AZs.
   # -----------------------
-  DebeziumPlugin:
-    Type: AWS::KafkaConnect::CustomPlugin
+  DMSSubnetGroup:
+    Type: AWS::DMS::ReplicationSubnetGroup
     Properties:
-      Name: !Sub debezium-plugin-${AWS::StackName}
-      ContentType: ZIP
-      Location:
-        S3Location:
-          BucketArn: !Sub arn:aws:s3:::${DebeziumBucket}
-          FileKey: !Ref DebeziumKey
+      ReplicationSubnetGroupIdentifier: !Sub cdc-dms-subnets-${AWS::StackName}
+      ReplicationSubnetGroupDescription: Subnets for DMS replication instance
+      SubnetIds: !Ref SubnetIds
 
   # -----------------------
-  # MSK Connect — IAM Role
+  # DMS — Replication Instance
+  # The compute node that runs the replication task.
+  # Set MultiAZ: true for production HA (doubles instance cost).
   # -----------------------
-  MSKConnectRole:
+  DMSReplicationInstance:
+    Type: AWS::DMS::ReplicationInstance
+    Properties:
+      ReplicationInstanceIdentifier: !Sub cdc-dms-${AWS::StackName}
+      ReplicationInstanceClass: !Ref DMSInstanceClass
+      AllocatedStorage: 50
+      MultiAZ: false
+      PubliclyAccessible: false
+      VpcSecurityGroupIds:
+        - !Ref CDCGroup
+      ReplicationSubnetGroupIdentifier: !Ref DMSSubnetGroup
+
+  # -----------------------
+  # DMS — IAM Role for Kinesis target writes
+  # -----------------------
+  DMSKinesisRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub cdc-msk-connect-${AWS::StackName}
+      RoleName: !Sub cdc-dms-kinesis-${AWS::StackName}
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
-              Service: kafkaconnect.amazonaws.com
+              Service: dms.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: msk-connect-policy
+        - PolicyName: dms-kinesis-write
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Sid: DebeziumPluginS3
+              - Sid: KinesisWrite
                 Effect: Allow
                 Action:
-                  - s3:GetObject
-                  - s3:ListBucket
-                Resource:
-                  - !Sub arn:aws:s3:::${DebeziumBucket}
-                  - !Sub arn:aws:s3:::${DebeziumBucket}/${DebeziumKey}
-              - Sid: MSKClusterAccess
-                Effect: Allow
-                Action:
-                  - kafka:DescribeCluster
-                  - kafka:DescribeClusterV2
-                  - kafka:GetBootstrapBrokers
-                Resource: !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
-              - Sid: SourceDBSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref SourceDBSecret
-              - Sid: MSKConnectLogs
-                Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                  - logs:DescribeLogGroups
-                  - logs:DescribeLogStreams
-                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/kafkaconnect/*
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                Resource: !GetAtt KinesisStream.Arn
 
   # -----------------------
-  # Debezium Connector
+  # DMS — Source Endpoint (MariaDB)
+  # DMS uses the 'mysql' engine for MariaDB. Credentials are resolved from
+  # Secrets Manager at deploy time via CloudFormation Dynamic References.
+  # SslMode 'require' encrypts the connection without CA verification
+  # (suitable inside a VPC).
   # -----------------------
-  DebeziumConnector:
-    Type: AWS::KafkaConnect::Connector
-    DependsOn: MSKCluster
+  DMSSourceEndpoint:
+    Type: AWS::DMS::Endpoint
+    DependsOn: SourceDBSecret
     Properties:
-      ConnectorName: !Sub debezium-mariadb-${AWS::StackName}
-      Capacity:
-        AutoScaling:
-          MinWorkerCount: 1
-          MaxWorkerCount: 4
-          McuCount: 1
-          ScaleInPolicy:
-            CpuUtilizationPercentage: 20
-          ScaleOutPolicy:
-            CpuUtilizationPercentage: 80
-      ConnectorConfiguration:
-        connector.class: io.debezium.connector.mysql.MySqlConnector
-        tasks.max: "1"
-        # MariaDB source connection — resolved from Secrets Manager at deploy time
-        database.hostname: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:host}}"
-        database.port: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:port}}"
-        database.user: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:username}}"
-        database.password: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:password}}"
-        database.server.id: !Sub "${SourceDBServerId}"
-        database.server.name: mariadb
-        database.include.list: !Ref SourceDBName
-        # Schema history topic — uses TLS, no SASL (Unauthenticated+TLS)
-        database.history.kafka.bootstrap.servers: !GetAtt MSKCluster.BootstrapBrokersTls
-        database.history.kafka.topic: !Sub schema-changes.${SourceDBName}
-        database.history.consumer.security.protocol: SSL
-        database.history.producer.security.protocol: SSL
-        # Route all table topics to a single topic so Lambda needs only one trigger
-        transforms: TopicRouter
-        transforms.TopicRouter.type: org.apache.kafka.connect.transforms.RegexRouter
-        transforms.TopicRouter.regex: .*
-        transforms.TopicRouter.replacement: !Ref KafkaTopic
-        # SSL — encrypts traffic between Debezium and MariaDB
-        database.ssl.mode: !Ref MariaDBSSLMode
-        # Snapshot and serialization
-        snapshot.mode: !Ref SnapshotMode
-        include.schema.changes: "false"
-        decimal.handling.mode: double
-        time.precision.mode: connect
-        tombstones.on.delete: "false"
-      KafkaCluster:
-        ApacheKafkaCluster:
-          BootstrapServers: !GetAtt MSKCluster.BootstrapBrokersTls
-          Vpc:
-            Subnets: !Ref SubnetIds
-            SecurityGroups:
-              - !Ref CDCGroup
-      KafkaClusterClientAuthentication:
-        AuthenticationType: NONE   # TLS encryption without SASL — valid with Unauthenticated enabled
-      KafkaClusterEncryptionInTransit:
-        EncryptionType: TLS
-      ServiceExecutionRoleArn: !GetAtt MSKConnectRole.Arn
-      Plugins:
-        - CustomPlugin:
-            CustomPluginArn: !Ref DebeziumPlugin
-            Revision: 1
+      EndpointIdentifier: !Sub cdc-source-${AWS::StackName}
+      EndpointType: source
+      EngineName: mysql
+      ServerName: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:host}}"
+      Port: !Ref SourceDBPort
+      DatabaseName: !Ref SourceDBName
+      Username: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:username}}"
+      Password: !Sub "{{resolve:secretsmanager:/cdc/${AWS::StackName}/source-db:SecretString:password}}"
+      SslMode: require
+      MySqlSettings:
+        EventsPollInterval: 5
+        ServerTimezone: UTC
+
+  # -----------------------
+  # DMS — Target Endpoint (Kinesis)
+  # MessageFormat: json produces the DMS CDC envelope that Lambda parses.
+  # PartitionIncludeSchemaTable routes all changes for a given table to the
+  # same shard, preserving per-table ordering.
+  # -----------------------
+  DMSTargetEndpoint:
+    Type: AWS::DMS::Endpoint
+    DependsOn: DMSKinesisRole
+    Properties:
+      EndpointIdentifier: !Sub cdc-target-${AWS::StackName}
+      EndpointType: target
+      EngineName: kinesis
+      KinesisSettings:
+        StreamArn: !GetAtt KinesisStream.Arn
+        MessageFormat: json
+        ServiceAccessRoleArn: !GetAtt DMSKinesisRole.Arn
+        IncludeTransactionDetails: false
+        IncludePartitionValue: false
+        PartitionIncludeSchemaTable: true
+        IncludeTableAlterOperations: false
+        IncludeControlDetails: false
+        IncludeNullAndEmpty: false
+
+  # -----------------------
+  # DMS — Replication Task
+  # Replicates all tables in SourceDBName. Switch MigrationMode to
+  # 'full-load-and-cdc' to let DMS snapshot rows before starting CDC.
+  # -----------------------
+  DMSReplicationTask:
+    Type: AWS::DMS::ReplicationTask
+    DependsOn:
+      - DMSReplicationInstance
+      - DMSSourceEndpoint
+      - DMSTargetEndpoint
+    Properties:
+      ReplicationTaskIdentifier: !Sub cdc-task-${AWS::StackName}
+      ReplicationInstanceArn: !Ref DMSReplicationInstance
+      SourceEndpointArn: !Ref DMSSourceEndpoint
+      TargetEndpointArn: !Ref DMSTargetEndpoint
+      MigrationType: !Ref MigrationMode
+      TableMappings: !Sub |
+        {
+          "rules": [
+            {
+              "rule-type": "selection",
+              "rule-id": "1",
+              "rule-name": "include-all-tables",
+              "object-locator": {
+                "schema-name": "${SourceDBName}",
+                "table-name": "%"
+              },
+              "rule-action": "include"
+            }
+          ]
+        }
+      ReplicationTaskSettings: |
+        {
+          "TargetMetadata": {
+            "SupportLobs": true,
+            "FullLobMode": false,
+            "LimitedSizeLobMode": true,
+            "LobMaxSize": 32
+          },
+          "FullLoadSettings": {
+            "DoDropTablesOnStart": false,
+            "StopTaskCachedChangesApplied": false,
+            "StopTaskCachedChangesNotApplied": false,
+            "MaxFullLoadSubTasks": 8,
+            "TransactionConsistencyTimeout": 600
+          },
+          "Logging": {
+            "EnableLogging": true,
+            "LogComponents": [
+              {"Id": "SOURCE_UNLOAD", "Severity": "LOGGER_SEVERITY_DEFAULT"},
+              {"Id": "TARGET_LOAD",   "Severity": "LOGGER_SEVERITY_DEFAULT"},
+              {"Id": "TASK_MANAGER",  "Severity": "LOGGER_SEVERITY_DEFAULT"}
+            ]
+          }
+        }
 
   # -----------------------
   # DLQ — SQS with SSE
@@ -368,7 +367,7 @@ Resources:
     Properties:
       QueueName: !Sub cdc-dlq-${AWS::StackName}
       MessageRetentionPeriod: 1209600  # 14 days
-      SqsManagedSseEnabled: true       # Encryption at rest
+      SqsManagedSseEnabled: true
 
   # -----------------------
   # CloudWatch Log Group
@@ -415,28 +414,17 @@ Resources:
               - Sid: SSLCertRead
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub arn:aws:s3:::${DebeziumBucket}/${SSLCACertKey}
-              - Sid: MSKClusterDescribe
+                Resource: !Sub arn:aws:s3:::${CertBucket}/${SSLCACertKey}
+              - Sid: KinesisRead
                 Effect: Allow
                 Action:
-                  - kafka:DescribeCluster
-                  - kafka:DescribeClusterV2
-                  - kafka:GetBootstrapBrokers
-                  - kafka:ListScramSecrets
-                Resource: !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
-              - Sid: MSKDataPlane
-                Effect: Allow
-                Action:
-                  - kafka-cluster:Connect
-                  - kafka-cluster:DescribeGroup
-                  - kafka-cluster:AlterGroup
-                  - kafka-cluster:DescribeTopic
-                  - kafka-cluster:ReadData
-                  - kafka-cluster:DescribeClusterDynamicConfiguration
-                Resource:
-                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/cdc-cluster-${AWS::StackName}/*
-                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:topic/cdc-cluster-${AWS::StackName}/*/*
-                  - !Sub arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/cdc-cluster-${AWS::StackName}/*/*
+                  - kinesis:GetRecords
+                  - kinesis:GetShardIterator
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                  - kinesis:ListStreams
+                  - kinesis:ListShards
+                Resource: !GetAtt KinesisStream.Arn
               - Sid: VPCNetworking
                 Effect: Allow
                 Action:
@@ -450,6 +438,19 @@ Resources:
 
   # -----------------------
   # Lambda Function
+  # Consumes DMS CDC events from Kinesis and applies them to PostgreSQL.
+  #
+  # DMS Kinesis message format (after base64-decode + JSON parse):
+  #   {
+  #     "metadata": {
+  #       "record-type": "data",          # skip "control" / "heartbeat"
+  #       "operation": "insert|update|delete|load",
+  #       "schema-name": "TKR",
+  #       "table-name":  "orders"
+  #     },
+  #     "data": { "col": "val", ... }     # after-image for insert/update/load
+  #                                       # PK columns only for delete
+  #   }
   # -----------------------
   CDCLambda:
     Type: AWS::Lambda::Function
@@ -474,7 +475,7 @@ Resources:
           DLQ_URL: !Ref CDCDeadLetterQueue
           SOURCE_SCHEMA: !Ref SourceSchema
           TARGET_SCHEMA: !Ref TargetSchema
-          SSL_CA_S3_BUCKET: !Ref DebeziumBucket
+          SSL_CA_S3_BUCKET: !Ref CertBucket
           SSL_CA_CERT_KEY: !Ref SSLCACertKey
       Code:
         ZipFile: |
@@ -581,7 +582,6 @@ Resources:
               now = time.monotonic()
               if cache_key in _pk_cache and now - _pk_cache_ttl.get(cache_key, 0.0) < PK_CACHE_TTL_SECONDS:
                   return _pk_cache[cache_key]
-              # Quote both parts to safely build the regclass reference
               qualified = f'"{schema}"."{table}"'
               cur.execute(
                   """
@@ -612,7 +612,8 @@ Resources:
 
 
           def decode_record(record):
-              raw = record.get('value')
+              """Decode a Kinesis record's base64-encoded DMS CDC event."""
+              raw = record.get('kinesis', {}).get('data')
               if not raw:
                   return None
               try:
@@ -626,36 +627,40 @@ Resources:
 
 
           def process_record(cur, payload):
+              """Apply a single DMS CDC event to PostgreSQL."""
               if not isinstance(payload, dict):
                   raise ValueError("Payload must be a JSON object")
 
-              op = payload.get("op")
-              source = payload.get("source", {})
-              source_db = source.get("db", "")
-              table = source.get("table")
+              metadata = payload.get('metadata', {})
+              record_type = metadata.get('record-type', '')
+
+              # Skip DMS control records (schema-change markers, heartbeats)
+              if record_type != 'data':
+                  return
+
+              op = metadata.get('operation', '')
+              source_schema = metadata.get('schema-name', '')
+              table = metadata.get('table-name', '')
+
               validate_identifier(table)
 
               # Skip events from schemas we are not replicating
-              if source_db != SOURCE_SCHEMA:
+              if source_schema != SOURCE_SCHEMA:
                   logger.info(json.dumps({
                       "event": "schema_skipped",
-                      "source_db": source_db,
+                      "source_schema": source_schema,
                       "table": table,
                   }))
                   return
 
-              # Treat snapshot reads as upserts
-              if op == "r":
-                  op = "c"
+              data = payload.get('data')
+              if not data or not isinstance(data, dict):
+                  raise ValueError(f"Missing 'data' for op={op!r} table={table!r}")
 
               # Two-part identifier: "TKRREPL"."tablename"
               tbl_id = sql.Identifier(TARGET_SCHEMA, table)
 
-              if op in ("c", "u"):
-                  data = payload.get("after")
-                  if not data or not isinstance(data, dict):
-                      raise ValueError(f"Missing 'after' for op={op!r} table={table!r}")
-
+              if op in ('insert', 'update', 'load'):
                   cols = list(data.keys())
                   vals = [data[c] for c in cols]
                   pk = get_primary_key(cur, TARGET_SCHEMA, table)
@@ -684,13 +689,10 @@ Resources:
                           cols=sql.SQL(", ").join(map(sql.Identifier, cols)),
                           vals=sql.SQL(", ").join(sql.Placeholder() for _ in cols),
                       )
-
                   cur.execute(query, vals)
 
-              elif op == "d":
-                  before = payload.get("before")
-                  if not before or not isinstance(before, dict):
-                      raise ValueError(f"Missing 'before' for op=d table={table!r}")
+              elif op == 'delete':
+                  # DMS sends primary key column(s) in 'data' for delete operations
                   pk = get_primary_key(cur, TARGET_SCHEMA, table)
                   query = sql.SQL("DELETE FROM {tbl} WHERE {where}").format(
                       tbl=tbl_id,
@@ -698,102 +700,92 @@ Resources:
                           sql.SQL("{col} = %s").format(col=sql.Identifier(k)) for k in pk
                       ),
                   )
-                  cur.execute(query, [before[k] for k in pk])
-
-
-          def process_partition(partition_key, records):
-              conn = get_connection()
-              cur = conn.cursor()
-              processed = 0
-              skipped = 0
-              try:
-                  for record in records:
-                      payload = decode_record(record)
-                      if payload is None:
-                          skipped += 1
-                          continue
-                      op = payload.get("op")
-                      if op not in ("c", "u", "d", "r"):
-                          skipped += 1
-                          continue
-                      process_record(cur, payload)
-                      processed += 1
-                  conn.commit()
-                  logger.info(json.dumps({
-                      "event": "partition_committed",
-                      "partition": partition_key,
-                      "processed": processed,
-                      "skipped": skipped,
-                  }))
-              except Exception:
-                  try:
-                      conn.rollback()
-                  except Exception as rb_err:
-                      logger.error(f"Rollback error: {rb_err}")
-                  cur.close()
-                  raise
-              cur.close()
-              return processed
+                  cur.execute(query, [data[k] for k in pk])
 
 
           def lambda_handler(event, context):
               total = 0
-              failed = []
+              # Kinesis event records are under 'Records' (capital R)
+              records = event.get('Records', [])
 
-              for partition_key, records in event.get('records', {}).items():
+              conn = get_connection()
+              cur = conn.cursor()
+
+              try:
+                  for record in records:
+                      payload = decode_record(record)
+                      if payload is None:
+                          continue
+                      metadata = payload.get('metadata', {})
+                      if metadata.get('record-type') != 'data':
+                          continue
+                      op = metadata.get('operation', '')
+                      if op not in ('insert', 'update', 'delete', 'load'):
+                          continue
+                      process_record(cur, payload)
+                      total += 1
+
+                  conn.commit()
+                  logger.info(json.dumps({
+                      "event": "batch_committed",
+                      "processed": total,
+                      "record_count": len(records),
+                  }))
+
+              except Exception as exc:
                   try:
-                      total += process_partition(partition_key, records)
-                  except Exception as exc:
-                      logger.error(json.dumps({
-                          "event": "partition_failed",
-                          "partition": partition_key,
-                          "error": str(exc),
-                          "error_type": type(exc).__name__,
-                          "record_count": len(records),
-                      }))
-                      failed.append(partition_key)
-                      try:
-                          sqs.send_message(
-                              QueueUrl=os.environ['DLQ_URL'],
-                              MessageBody=json.dumps({
-                                  "partition": partition_key,
-                                  "error": str(exc),
-                                  "error_type": type(exc).__name__,
-                                  "record_count": len(records),
-                                  "function_name": context.function_name,
-                                  "aws_request_id": context.aws_request_id,
-                              }),
-                          )
-                      except Exception as dlq_err:
-                          logger.error(f"DLQ send failed: {dlq_err}")
+                      conn.rollback()
+                  except Exception as rb_err:
+                      logger.error(f"Rollback error: {rb_err}")
 
-              logger.info(json.dumps({
-                  "event": "handler_complete",
-                  "total_processed": total,
-                  "failed_partitions": len(failed),
-              }))
+                  logger.error(json.dumps({
+                      "event": "batch_failed",
+                      "error": str(exc),
+                      "error_type": type(exc).__name__,
+                      "record_count": len(records),
+                  }))
 
-              if failed:
-                  raise RuntimeError(f"Failed partitions: {failed}")
+                  try:
+                      sqs.send_message(
+                          QueueUrl=os.environ['DLQ_URL'],
+                          MessageBody=json.dumps({
+                              "error": str(exc),
+                              "error_type": type(exc).__name__,
+                              "record_count": len(records),
+                              "function_name": context.function_name,
+                              "aws_request_id": context.aws_request_id,
+                          }),
+                      )
+                  except Exception as dlq_err:
+                      logger.error(f"DLQ send failed: {dlq_err}")
 
+                  raise
+
+              cur.close()
               return {"status": "ok", "processed": total}
 
   # -----------------------
-  # MSK Event Source Mapping — wires Lambda to MSK (replaces manual console step)
+  # Kinesis Event Source Mapping — wires Lambda to the Kinesis stream.
+  # BisectBatchOnFunctionError halves the batch on failure to isolate bad
+  # records. After MaximumRetryAttempts the exhausted batch is sent to the
+  # DLQ via DestinationConfig (using the Lambda execution role).
   # -----------------------
-  MSKEventSource:
+  KinesisEventSource:
     Type: AWS::Lambda::EventSourceMapping
     DependsOn:
       - CDCLambda
-      - DebeziumConnector
+      - DMSReplicationTask
     Properties:
-      EventSourceArn: !Ref MSKCluster
+      EventSourceArn: !GetAtt KinesisStream.Arn
       FunctionName: !GetAtt CDCLambda.Arn
       StartingPosition: LATEST
       BatchSize: 100
       MaximumBatchingWindowInSeconds: 5
-      Topics:
-        - !Ref KafkaTopic
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt CDCDeadLetterQueue.Arn
 
   # -----------------------
   # CloudWatch Alarms
@@ -832,11 +824,32 @@ Resources:
         - Name: QueueName
           Value: !GetAtt CDCDeadLetterQueue.QueueName
 
+  KinesisIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub cdc-kinesis-lag-${AWS::StackName}
+      AlarmDescription: Lambda is falling behind reading Kinesis — CDC replication lag
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Namespace: AWS/Kinesis
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 300000  # 5 minutes
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref KinesisStream
+
 Outputs:
 
-  MSKClusterArn:
-    Description: MSK Cluster ARN
-    Value: !Ref MSKCluster
+  KinesisStreamArn:
+    Description: Kinesis Data Stream ARN
+    Value: !GetAtt KinesisStream.Arn
+
+  DMSReplicationTaskArn:
+    Description: DMS Replication Task ARN
+    Value: !Ref DMSReplicationTask
 
   LambdaFunctionArn:
     Description: CDC Lambda function ARN

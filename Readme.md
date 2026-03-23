@@ -1,24 +1,24 @@
 # MariaDB → PostgreSQL CDC Pipeline
 
-Real-time Change Data Capture using AWS MSK (Kafka), Debezium MSK Connect, and Lambda.
+Real-time Change Data Capture using AWS DMS streaming replication, Kinesis Data Streams, and Lambda.
 
 ## Architecture
 
 ```
 MariaDB (binlog)
-  └─► Debezium MSK Connect  ──►  MSK (Kafka, TLS)  ──►  Lambda  ──►  PostgreSQL
-                                                              │
-                                                              └─► SQS DLQ (on failure)
+  └─► AWS DMS (CDC task)  ──►  Kinesis Data Streams  ──►  Lambda  ──►  PostgreSQL
+                                                               │
+                                                               └─► SQS DLQ (on failure)
 ```
 
 **What it does:**
-- Debezium reads the MariaDB binary log and publishes change events to Kafka
-- A RegexRouter SMT routes all 130+ table topics into a single Kafka topic
-- Lambda consumes that topic, upserts inserts/updates, and deletes rows in PostgreSQL
+- DMS reads the MariaDB binary log and publishes CDC events to a Kinesis Data Stream
+- DMS partitions records by `schema.table` so changes for the same table always land on the same shard (ordered delivery per table)
+- Lambda consumes the stream, upserts inserts/updates, and deletes rows in PostgreSQL
 - Source schema `TKR` is mapped to target schema `TKRREPL`; table names stay the same
 - Both MariaDB and PostgreSQL credentials are stored in AWS Secrets Manager
-- Failed partitions are sent to an SQS Dead Letter Queue with full error context
-- CloudWatch alarms fire on Lambda errors or DLQ depth > 0
+- Failed batches are sent to an SQS Dead Letter Queue with full error context
+- CloudWatch alarms fire on Lambda errors, DLQ depth > 0, or Kinesis iterator age > 5 min
 
 ---
 
@@ -35,12 +35,12 @@ binlog_row_image = FULL
 server_id        = 1        # must be unique across all replicas
 ```
 
-Create a dedicated replication user:
+Create a dedicated replication user for DMS:
 
 ```sql
-CREATE USER 'debezium'@'%' IDENTIFIED BY 'strong-password';
+CREATE USER 'dms_user'@'%' IDENTIFIED BY 'strong-password';
 GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT
-  ON *.* TO 'debezium'@'%';
+  ON *.* TO 'dms_user'@'%';
 FLUSH PRIVILEGES;
 ```
 
@@ -49,8 +49,8 @@ FLUSH PRIVILEGES;
 ### 2. Run the initial load (required before CDC starts)
 
 The initial load copies all existing rows from MariaDB `TKR` into PostgreSQL `TKRREPL`
-before the CDC pipeline starts. This is far faster than Debezium's built-in snapshot
-(`snapshot.mode: initial`), which routes every row through Kafka.
+before the CDC pipeline starts. This is far faster than using DMS `full-load-and-cdc`
+mode for large datasets, which processes the full-load rows through Kinesis.
 
 **Run this from an EC2 instance in the same VPC as both databases** — same-VPC
 traffic avoids the public internet and gets you 1–10 Gbps throughput.
@@ -71,7 +71,7 @@ You do **not** need to create the schema or tables manually beforehand.
 ```bash
 python3 initial_load.py \
   --source-host mariadb.internal \
-  --source-user debezium \
+  --source-user dms_user \
   --source-pass SECRET \
   --source-db   TKR \
   --target-host postgres.internal \
@@ -90,7 +90,7 @@ Omit `--create-tables`. The script will insert directly into the existing tables
 
 ```bash
 python3 initial_load.py \
-  --source-host mariadb.internal --source-user debezium --source-pass SECRET \
+  --source-host mariadb.internal --source-user dms_user --source-pass SECRET \
   --source-db TKR \
   --target-host postgres.internal --target-user pgwriter --target-pass SECRET \
   --target-db targetdb --target-schema TKRREPL \
@@ -117,6 +117,7 @@ python3 initial_load.py \
 | `--batch-size` | `10000` | Rows per INSERT batch |
 | `--tables` | all | Comma-separated table filter, e.g. `ORDER_HEADER,ORDER_LINE` |
 | `--no-truncate` | off | Skip TRUNCATE — safe for reruns, skips existing rows via ON CONFLICT DO NOTHING |
+| `--ssl-ca` | none | Path to CA bundle for TLS verification on both MariaDB and PostgreSQL connections |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 
 #### 2e. What `--create-tables` does and does not create
@@ -192,8 +193,8 @@ consistent snapshot was opened:
   binlog_file : mysql-bin.000042
   binlog_pos  : 1048576
 
-  Deploy the CDC stack with SnapshotMode=schema_only.
-  Debezium will stream changes from the current binlog
+  Deploy the CDC stack with MigrationMode=cdc.
+  DMS will stream changes from the current binlog
   position onward. Any DML that occurred during this load
   will arrive as CDC events and be upserted by Lambda.
 =================================================================
@@ -204,18 +205,7 @@ changed in MariaDB during the load window will be corrected by CDC upserts.
 
 ---
 
-### 3. Upload the Debezium plugin to S3
-
-```bash
-curl -LO https://repo1.maven.org/maven2/io/debezium/debezium-connector-mysql/2.5.0.Final/debezium-connector-mysql-2.5.0.Final-plugin.tar.gz
-
-aws s3 mb s3://your-debezium-bucket
-aws s3 cp debezium-connector-mysql-2.5.0.Final-plugin.tar.gz s3://your-debezium-bucket/
-```
-
----
-
-### 4. Build a psycopg2 Lambda Layer
+### 3. Build a psycopg2 Lambda Layer
 
 Lambda does not include psycopg2. Build a layer once and supply its ARN as `Psycopg2LayerArn`:
 
@@ -254,10 +244,8 @@ aws cloudformation deploy \
     PGDatabase=targetdb \
     PGUser=pgwriter \
     PGPass=REPLACE_ME \
-    DebeziumBucket=your-debezium-bucket \
-    DebeziumKey=debezium-connector-mysql-2.5.0.Final-plugin.tar.gz \
     Psycopg2LayerArn=arn:aws:lambda:us-east-1:123456789012:layer:psycopg2-python311:1 \
-    SnapshotMode=schema_only
+    MigrationMode=cdc
 ```
 
 **Do not pass passwords on the command line in production.** Fetch them from SSM at deploy time:
@@ -277,11 +265,17 @@ aws cloudformation deploy \
     PGDatabase=targetdb \
     PGUser=pgwriter \
     PGPass=$(aws ssm get-parameter --name /cdc/pg-pass --with-decryption --query Parameter.Value --output text) \
-    DebeziumBucket=your-debezium-bucket \
-    DebeziumKey=debezium-connector-mysql-2.5.0.Final-plugin.tar.gz \
     Psycopg2LayerArn=arn:aws:lambda:us-east-1:123456789012:layer:psycopg2-python311:1 \
-    SnapshotMode=schema_only
+    MigrationMode=cdc
 ```
+
+> **Note:** After CloudFormation deploys successfully, you must **start the DMS replication task** manually. CloudFormation creates it in a stopped state:
+> ```bash
+> aws dms start-replication-task \
+>   --replication-task-arn $(aws cloudformation describe-stacks --stack-name cdc-prod \
+>     --query "Stacks[0].Outputs[?OutputKey=='DMSReplicationTaskArn'].OutputValue" --output text) \
+>   --start-replication-task-type start-replication
+> ```
 
 ---
 
@@ -289,26 +283,26 @@ aws cloudformation deploy \
 
 | Parameter | Default | Description |
 |---|---|---|
-| `VpcId` | — | VPC for MSK, Lambda, MSK Connect |
+| `VpcId` | — | VPC for DMS, Lambda, and Kinesis |
 | `SubnetIds` | — | Comma-separated list of ≥2 subnets (different AZs) |
 | `SourceDBHost` | — | MariaDB hostname |
 | `SourceDBPort` | `3306` | MariaDB port |
-| `SourceDBUser` | `debezium` | MariaDB replication user |
+| `SourceDBUser` | `dms_user` | MariaDB replication user (needs REPLICATION SLAVE, REPLICATION CLIENT, SELECT) |
 | `SourceDBPass` | — | MariaDB password (NoEcho — stored in Secrets Manager on deploy) |
 | `SourceDBName` | — | MariaDB database to replicate (e.g. `TKR`) |
-| `SourceDBServerId` | `184054` | Unique replication server ID — must differ from other replicas |
 | `PGHost` | — | PostgreSQL hostname |
 | `PGPort` | `5432` | PostgreSQL port |
 | `PGUser` | — | PostgreSQL write user |
 | `PGPass` | — | PostgreSQL password (NoEcho — stored in Secrets Manager, fetched by Lambda at runtime) |
 | `PGDatabase` | — | Target PostgreSQL database name |
-| `DebeziumBucket` | — | S3 bucket containing the Debezium connector plugin ZIP |
-| `DebeziumKey` | — | S3 key for the Debezium connector plugin ZIP |
+| `KinesisShardCount` | `2` | Number of Kinesis shards — increase for high-throughput workloads |
+| `DMSInstanceClass` | `dms.t3.medium` | DMS replication instance size |
+| `MigrationMode` | `cdc` | `cdc` after running `initial_load.py`; `full-load-and-cdc` to let DMS snapshot first |
 | `Psycopg2LayerArn` | — | Lambda Layer ARN for psycopg2 (Python 3.11) |
-| `KafkaTopic` | `cdc.all-changes` | Kafka topic Lambda consumes |
 | `SourceSchema` | `TKR` | MariaDB schema — events from other schemas are skipped |
 | `TargetSchema` | `TKRREPL` | PostgreSQL schema to write into |
-| `SnapshotMode` | `schema_only` | `schema_only` after `initial_load.py`; `initial` to let Debezium snapshot (slow for large datasets) |
+| `CertBucket` | `""` | S3 bucket containing the RDS CA bundle (optional — for Lambda → PostgreSQL TLS verification) |
+| `SSLCACertKey` | `""` | S3 key of the RDS CA bundle within `CertBucket` (optional) |
 
 ---
 
@@ -322,7 +316,7 @@ This creates the schema, creates all tables, and copies all existing rows:
 
 ```bash
 python3 initial_load.py \
-  --source-host mariadb.internal --source-user debezium --source-pass SECRET \
+  --source-host mariadb.internal --source-user dms_user --source-pass SECRET \
   --source-db TKR \
   --target-host postgres.internal --target-user pgwriter --target-pass SECRET \
   --target-db targetdb --target-schema TKRREPL \
@@ -340,7 +334,7 @@ ALTER TABLE "TKRREPL"."ORDER_LINE"
   ADD CONSTRAINT fk_order FOREIGN KEY (order_id) REFERENCES "TKRREPL"."ORDER_HEADER"(id);
 ```
 
-**Step 3 — Deploy the CDC stack with `SnapshotMode=schema_only`**
+**Step 3 — Deploy the CDC stack with `MigrationMode=cdc`**
 
 ```bash
 aws cloudformation deploy \
@@ -348,15 +342,24 @@ aws cloudformation deploy \
   --stack-name cdc-prod \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
-    SnapshotMode=schema_only \
+    MigrationMode=cdc \
     ... (all other parameters)
 ```
 
-Debezium starts streaming from the current binlog position. It does **not** re-read
-existing rows. Any DML that occurred in MariaDB during the initial load will arrive
-as CDC events and be upserted by Lambda (`ON CONFLICT DO UPDATE`).
+**Step 4 — Start the DMS replication task**
 
-**Step 4 — Verify**
+```bash
+aws dms start-replication-task \
+  --replication-task-arn $(aws cloudformation describe-stacks --stack-name cdc-prod \
+    --query "Stacks[0].Outputs[?OutputKey=='DMSReplicationTaskArn'].OutputValue" --output text) \
+  --start-replication-task-type start-replication
+```
+
+DMS begins streaming from the current binlog position. It does **not** re-read existing
+rows. Any DML that occurred in MariaDB during the initial load will arrive as CDC events
+and be upserted by Lambda (`ON CONFLICT DO UPDATE`).
+
+**Step 5 — Verify**
 
 ```sql
 -- MariaDB
@@ -374,19 +377,22 @@ Then make a test change in MariaDB and confirm it appears in PostgreSQL within s
 
 | Resource | Purpose |
 |---|---|
-| `AWS::SecretsManager::Secret` (SourceDBSecret) | MariaDB credentials — injected into Debezium connector via CloudFormation Dynamic References |
+| `AWS::SecretsManager::Secret` (SourceDBSecret) | MariaDB credentials — injected into DMS source endpoint via CloudFormation Dynamic References |
 | `AWS::SecretsManager::Secret` (PGSecret) | PostgreSQL credentials — fetched by Lambda at runtime, never in env vars |
-| `AWS::EC2::SecurityGroup` | Self-referencing SG for MSK, Lambda, MSK Connect — ports 9092/9094 intra-group only |
-| `AWS::MSK::Cluster` | Kafka cluster, TLS-only encryption, IAM + Unauthenticated auth |
-| `AWS::KafkaConnect::CustomPlugin` | Debezium MySQL connector plugin loaded from S3 |
-| `AWS::IAM::Role` (MSKConnectRole) | S3 + MSK + Secrets Manager access for Debezium — no wildcard actions |
-| `AWS::KafkaConnect::Connector` | Debezium CDC connector with RegexRouter (all tables → single topic) |
+| `AWS::EC2::SecurityGroup` | Shared SG for DMS replication instance and Lambda — all outbound allowed |
+| `AWS::Kinesis::Stream` | CDC event stream; KMS encryption at rest, 7-day retention |
+| `AWS::DMS::ReplicationSubnetGroup` | Subnet group for the DMS replication instance (≥2 AZs) |
+| `AWS::DMS::ReplicationInstance` | DMS compute node that drives the CDC task |
+| `AWS::IAM::Role` (DMSKinesisRole) | Grants DMS permission to `PutRecords` on the Kinesis stream |
+| `AWS::DMS::Endpoint` (source) | MariaDB source — `mysql` engine, credentials from Secrets Manager, `ssl=require` |
+| `AWS::DMS::Endpoint` (target) | Kinesis target — `PartitionIncludeSchemaTable` for per-table ordering |
+| `AWS::DMS::ReplicationTask` | CDC task replicating all tables in `SourceDBName` |
 | `AWS::SQS::Queue` | DLQ with SSE encryption and 14-day retention |
 | `AWS::Logs::LogGroup` | Lambda log group with 30-day retention |
-| `AWS::IAM::Role` (LambdaRole) | Scoped: Secrets Manager, SQS, MSK data plane, CloudWatch, VPC networking |
+| `AWS::IAM::Role` (LambdaRole) | Scoped: Secrets Manager, SQS, Kinesis read, CloudWatch, VPC networking |
 | `AWS::Lambda::Function` | CDC consumer — SQL injection safe, connection health checks, structured JSON logs |
-| `AWS::Lambda::EventSourceMapping` | Wires Lambda to MSK topic — no manual console step needed |
-| `AWS::CloudWatch::Alarm` ×2 | Lambda error alarm and DLQ depth alarm |
+| `AWS::Lambda::EventSourceMapping` | Wires Lambda to Kinesis; `BisectBatchOnFunctionError`, 3 retries, DLQ on exhaustion |
+| `AWS::CloudWatch::Alarm` ×3 | Lambda error alarm, DLQ depth alarm, Kinesis iterator age alarm |
 
 ---
 
@@ -404,17 +410,32 @@ aws cloudwatch get-metric-statistics \
   --end-time $(date -u +%Y-%m-%dT%H:%M:%SZ) \
   --period 300 --statistics Sum
 
+# Kinesis iterator age (replication lag)
+aws cloudwatch get-metric-statistics \
+  --namespace AWS/Kinesis \
+  --metric-name GetRecords.IteratorAgeMilliseconds \
+  --dimensions Name=StreamName,Value=cdc-stream-cdc-prod \
+  --start-time $(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ) \
+  --end-time $(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  --period 300 --statistics Maximum
+
 # DLQ message count
 aws sqs get-queue-attributes \
   --queue-url $(aws cloudformation describe-stacks --stack-name cdc-prod \
     --query "Stacks[0].Outputs[?OutputKey=='DLQUrl'].OutputValue" --output text) \
   --attribute-names ApproximateNumberOfMessages
+
+# DMS task status
+aws dms describe-replication-tasks \
+  --filters Name=replication-task-arn,Values=$(aws cloudformation describe-stacks \
+    --stack-name cdc-prod \
+    --query "Stacks[0].Outputs[?OutputKey=='DMSReplicationTaskArn'].OutputValue" --output text)
 ```
 
 ### Replaying DLQ messages
 
-DLQ messages contain `partition`, `error_type`, `record_count`, `function_name`, and
-`aws_request_id`. Inspect before replaying:
+DLQ messages contain `error_type`, `record_count`, `function_name`, and `aws_request_id`.
+Inspect before replaying:
 
 ```bash
 aws sqs receive-message --queue-url <DLQ_URL> --max-number-of-messages 1
@@ -436,7 +457,13 @@ or re-trigger the event.
    ```bash
    python3 initial_load.py ... --tables new_table --no-truncate
    ```
-3. Debezium detects the new table automatically — no connector restart needed.
+3. Reload the DMS replication task so it picks up the new table:
+   ```bash
+   aws dms stop-replication-task --replication-task-arn <TASK_ARN>
+   # Wait for it to stop, then:
+   aws dms start-replication-task --replication-task-arn <TASK_ARN> \
+     --start-replication-task-type resume-processing
+   ```
 4. The Lambda PK cache (TTL 5 min) discovers the new table's primary key on first CDC event.
 
 ### Rotating PostgreSQL credentials
@@ -447,26 +474,24 @@ aws secretsmanager update-secret \
   --secret-id /cdc/cdc-prod/pg-credentials \
   --secret-string '{"host":"...","port":5432,"dbname":"...","username":"...","password":"NEW_PASS"}'
 
-# 2. Lambda picks up the new credentials automatically on the next cold start
-#    or within the Secrets Manager cache TTL (5 min). Force a cold start by
-#    updating any environment variable:
+# 2. Lambda picks up the new credentials automatically on the next cold start.
+#    Force a cold start by touching any environment variable:
 aws lambda update-function-configuration \
   --function-name cdc-lambda-cdc-prod \
-  --environment "Variables={PG_SECRET_ARN=$(aws secretsmanager describe-secret \
-    --secret-id /cdc/cdc-prod/pg-credentials --query ARN --output text),\
-DLQ_URL=...,SOURCE_SCHEMA=TKR,TARGET_SCHEMA=TKRREPL}"
+  --environment "Variables={PG_SECRET_ARN=<ARN>,DLQ_URL=<URL>,SOURCE_SCHEMA=TKR,TARGET_SCHEMA=TKRREPL}"
 ```
 
 ### Rotating MariaDB credentials
 
 ```bash
-# 1. Update the secret
+# 1. Update the MariaDB user password
+# 2. Update the secret
 aws secretsmanager update-secret \
   --secret-id /cdc/cdc-prod/source-db \
-  --secret-string '{"host":"...","port":3306,"username":"debezium","password":"NEW_PASS","dbname":"TKR"}'
+  --secret-string '{"host":"...","port":3306,"username":"dms_user","password":"NEW_PASS","dbname":"TKR"}'
 
-# 2. The Debezium connector was configured with the old password at deploy time.
-#    Redeploy the connector to pick up the new secret value:
+# 3. Update the DMS source endpoint to pick up the new credentials.
+#    The endpoint was configured via CloudFormation Dynamic References — redeploy:
 aws cloudformation deploy \
   --template-file full-cdc-pipeline.yaml \
   --stack-name cdc-prod \
@@ -478,27 +503,24 @@ aws cloudformation deploy \
 
 ## Known Limitations
 
-1. **MariaDB credentials resolved at deploy time** — Both MariaDB and PostgreSQL
-   credentials are stored in AWS Secrets Manager. PostgreSQL credentials are fetched
-   by Lambda at runtime (fully secure). MariaDB credentials are resolved by
-   CloudFormation at deploy time via Dynamic References and stored in the MSK Connect
-   connector configuration. A principal with `kafkaconnect:DescribeConnector` may be
-   able to read the resolved values. For true runtime resolution, bundle
-   [`amazon-msk-config-providers`](https://github.com/aws-samples/msk-config-providers)
-   with the Debezium plugin ZIP.
+1. **MariaDB credentials resolved at deploy time** — PostgreSQL credentials are fetched
+   by Lambda at runtime (fully secure). MariaDB credentials are resolved by CloudFormation
+   at deploy time via Dynamic References and stored in the DMS endpoint configuration.
+   A principal with `dms:DescribeEndpoints` may be able to read the resolved values.
+   Rotate via Secrets Manager + stack redeploy (see runbook above).
 
-2. **Single Kafka topic** — All 130+ tables are routed to one topic via RegexRouter.
-   Table identity is preserved in each event's `source.table` field. Lambda
-   EventSourceMapping subscribes to this single topic.
-
-3. **Schema evolution** — Adding or dropping columns in MariaDB requires the
+2. **Schema evolution** — Adding or dropping columns in MariaDB requires the
    corresponding change in PostgreSQL before CDC events arrive. Column renames will
-   cause Lambda errors until the PK cache TTL expires (5 min) and the new schema
-   is used.
+   cause Lambda errors until the PK cache TTL expires (5 min) and the new schema is used.
 
-4. **No distributed transactions** — Each Kafka partition is committed independently.
-   A Lambda crash mid-batch may cause partial writes. Kafka's at-least-once semantics
-   combined with idempotent upserts (`ON CONFLICT DO UPDATE`) keep data consistent.
+3. **No distributed transactions** — Lambda commits the entire Kinesis batch atomically.
+   A crash mid-batch triggers `BisectBatchOnFunctionError` (splits the batch, retries
+   each half). After 3 retries, the batch is forwarded to the DLQ. Idempotent upserts
+   (`ON CONFLICT DO UPDATE`) keep data consistent on retry.
+
+4. **DMS task must be started manually** — CloudFormation creates the DMS replication
+   task in a stopped state. Run `aws dms start-replication-task` after deployment
+   (see Deploy section above).
 
 5. **AUTO_INCREMENT sequences** — `--create-tables` creates `AUTO_INCREMENT` columns
    as `INTEGER`/`BIGINT` (not `SERIAL`) so that explicit IDs load without conflict.
@@ -510,5 +532,10 @@ aws cloudformation deploy \
    SELECT setval('"TKRREPL"."order_header_id_seq"', MAX(id)) FROM "TKRREPL"."ORDER_HEADER";
    ```
 
-6. **MSK broker sizing** — MSK is provisioned with `kafka.m5.large` (2 brokers, 100 GB
-   EBS each). Review cost and resize based on actual throughput requirements.
+6. **Kinesis shard sizing** — The default of 2 shards supports up to 2 MB/s write
+   throughput from DMS. If DMS throughput exceeds this, increase `KinesisShardCount`
+   and redeploy. The `KinesisIteratorAgeAlarm` will alert before data loss occurs.
+
+7. **DMS instance sizing** — `dms.t3.medium` suits most CDC workloads. For very
+   high-throughput tables or schemas with 100+ tables, consider `dms.c5.large` or larger.
+   Set `MultiAZ: true` in the template for production HA.
